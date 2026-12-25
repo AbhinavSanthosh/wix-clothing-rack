@@ -39,6 +39,22 @@ class ClothingRackElement extends HTMLElement {
     this.lastClientX = null;        // last pointer X, for hover direction
     this.scrollZone = null;         // screen rect where the wheel is active
     this.isLoaded = false;
+    this._disposed = false;
+    this._rafId = null;
+
+    // Mobile / touch interaction state (screens under 768px use an infinite
+    // 3-slot carousel over all garments).
+    this.isMobile = typeof window !== 'undefined' && window.innerWidth < 768;
+    this.touchStartX = 0;
+    this.touchEndX = 0;
+    this._onWheel = null;
+    this._onPointerMove = null;
+    this._onPointerLeave = null;
+    this._onClick = null;
+    this._onTouchStart = null;
+    this._onTouchMove = null;
+    this._onTouchEnd = null;
+    this._onTouchCancel = null;
 
     // Garment blank URLs (override via element attributes or fall back to procedural shapes).
     // Rack and hanger are always generated from primitives.
@@ -94,19 +110,11 @@ class ClothingRackElement extends HTMLElement {
     this.loadDependencies().then(() => this.boot());
 
     this._onResize = this.onResize.bind(this);
-    this._onWheel = this.onWheel.bind(this);
-    this._onPointerMove = this.onPointerMove.bind(this);
-    this._onPointerLeave = this.onPointerLeave.bind(this);
-    this._onClick = this.onClick.bind(this);
-
     window.addEventListener('resize', this._onResize);
-    this.container.addEventListener('click', this._onClick);
-    this.container.addEventListener('pointermove', this._onPointerMove);
-    this.container.addEventListener('pointerleave', this._onPointerLeave);
 
-    // Drive the rack with the mouse wheel; prevent the page from scrolling.
+    // Interaction listeners are bound in boot() once mobile vs desktop is known:
+    // desktop uses wheel/hover/click, mobile uses touch gestures on the canvas.
     this.container.style.touchAction = 'none';
-    this.container.addEventListener('wheel', this._onWheel, { passive: false });
 
     // Resize observer catches container-only size changes (e.g. Wix layout shifts)
     if (typeof ResizeObserver !== 'undefined') {
@@ -117,12 +125,7 @@ class ClothingRackElement extends HTMLElement {
 
   disconnectedCallback() {
     window.removeEventListener('resize', this._onResize);
-    if (this.container) {
-      this.container.removeEventListener('click', this._onClick);
-      this.container.removeEventListener('pointermove', this._onPointerMove);
-      this.container.removeEventListener('pointerleave', this._onPointerLeave);
-      this.container.removeEventListener('wheel', this._onWheel);
-    }
+    this.teardownInteractions();
     if (this._resizeObserver) {
       this._resizeObserver.disconnect();
       this._resizeObserver = null;
@@ -133,7 +136,10 @@ class ClothingRackElement extends HTMLElement {
   attributeChangedCallback(name, oldValue, newValue) {
     if (name === 'data-products') {
       this.products = this.parseProducts(newValue);
-      if (this.isLoaded) this.rebuildGarments();
+      if (this.isLoaded) {
+        this.rebuildGarments();
+        this.setupInteractions();
+      }
     }
     if (name.startsWith('data-model-')) {
       const key = name.replace('data-model-', '').replace('oversized-tee', 'oversizedTee');
@@ -178,8 +184,10 @@ class ClothingRackElement extends HTMLElement {
   // ---------------------------------------------------------------------------
 
   async boot() {
+    if (this._disposed) return;
     this.initThree();
     await this.loadAssets();
+    if (this._disposed) return;
 
     this.products = this.parseProducts(this.getAttribute('data-products'));
     if (!this.products.length) {
@@ -188,6 +196,7 @@ class ClothingRackElement extends HTMLElement {
     }
     this.buildRack();
     this.rebuildGarments();
+    this.setupInteractions();
     this.computeScrollZone();
 
     this.isLoaded = true;
@@ -307,6 +316,7 @@ class ClothingRackElement extends HTMLElement {
     // For now only tee blanks are supported.
     const url = this.modelUrls.tee || 'assets/tee.glb';
     const teeModel = url ? await loadGltf(url) : null;
+    if (this._disposed) return;
 
     if (teeModel) {
       // Scale to a consistent garment height (rack top bar is now at y=5).
@@ -491,22 +501,33 @@ class ClothingRackElement extends HTMLElement {
   }
 
   clearGarments() {
-    const disposeNode = (node) => {
+    const hasGsap = typeof gsap !== 'undefined';
+
+    // Dispose only per-garment cloned materials (and their unique textures).
+    // Geometries are shared with the blank/hanger templates and are disposed
+    // once in dispose(), not per garment.
+    const disposeMaterials = (node) => {
       node.traverse((child) => {
-        if (child.isMesh) {
-          if (child.geometry) child.geometry.dispose();
-          if (child.material) {
-            if (Array.isArray(child.material)) child.material.forEach((m) => m.dispose());
-            else child.material.dispose();
-          }
-        }
+        if (!child.isMesh || !child.material) return;
+        const materials = Array.isArray(child.material) ? child.material : [child.material];
+        materials.forEach((mat) => {
+          if (!mat) return;
+          if (mat.map) mat.map.dispose();
+          mat.dispose();
+        });
       });
     };
 
     for (const g of this.garments) {
-      this.scene.remove(g.group);
-      if (g.mesh) disposeNode(g.mesh);
-      if (g.hanger) disposeNode(g.hanger);
+      // Stop in-flight swipe/hover/drop tweens before removing the group.
+      if (hasGsap) {
+        gsap.killTweensOf(g.group.position);
+        gsap.killTweensOf(g.group.rotation);
+        if (g.hanger) gsap.killTweensOf(g.hanger.scale);
+      }
+      if (this.scene) this.scene.remove(g.group);
+      if (g.mesh) disposeMaterials(g.mesh);
+      if (g.hanger) disposeMaterials(g.hanger);
     }
     this.garments = [];
   }
@@ -515,7 +536,14 @@ class ClothingRackElement extends HTMLElement {
     this.clearGarments();
     if (!this.products.length) return;
 
-    const spacing = 1.6;
+    // Mobile view (< 768px) uses an infinite 3-slot carousel over ALL products;
+    // desktop shows all garments inline along the rod.
+    const isMobile = window.innerWidth < 768;
+    this.isMobile = isMobile;
+
+    // Mobile uses the full product list in an infinite 3-slot circular carousel
+    // (active in the centre, previous on the left, next on the right).
+    const spacing = isMobile ? 2.0 : 1.6;
     const totalWidth = (this.products.length - 1) * spacing;
     const startX = -totalWidth / 2;
 
@@ -523,8 +551,14 @@ class ClothingRackElement extends HTMLElement {
       this.spawnGarment(product, startX + index * spacing, index);
     });
 
-    // Start idle — no garment popped out.
-    this.activeGarmentIndex = -1;
+    if (isMobile) {
+      // Mobile always has a centred active item (the carousel's current index).
+      this.updateMobileRack(0, true);
+    } else {
+      // Desktop starts idle — no garment popped out.
+      this.activeGarmentIndex = -1;
+      this.activeViewMode = 'side';
+    }
   }
 
   spawnGarment(product, x, index) {
@@ -537,6 +571,18 @@ class ClothingRackElement extends HTMLElement {
     // Shirt: the tee.glb is modelled right-side up (neck hole at +Y, hem at -Y),
     // so no flip is needed — just offset it down so its neck sits on the hanger.
     const shirt = blank.clone();
+    // Clone the shirt materials immediately (not just in the async texture path)
+    // so every garment owns its materials from the start and clearGarments() can
+    // safely dispose them without touching the shared blank template.
+    shirt.traverse((child) => {
+      if (child.isMesh && child.material) {
+        child.material = child.material.clone();
+        child.material.map = null;
+        child.material.roughness = 0.9;
+        child.material.metalness = 0.0;
+        child.material.needsUpdate = true;
+      }
+    });
     const shirtBox = new THREE.Box3().setFromObject(shirt);
     const SHOULDER_Y = -0.3; // collar sits just below the hook so the hanger hides inside the shirt
     shirt.position.y = SHOULDER_Y - shirtBox.max.y;
@@ -553,13 +599,12 @@ class ClothingRackElement extends HTMLElement {
     });
     group.add(hanger);
 
-    // Plain colour (or texture if provided) — clone each material so garments never
-    // share/overwrite, and force it to behave like matte cotton (not shiny plastic).
+    // Plain colour (or texture if provided) — materials were cloned above, so
+    // garments never share/overwrite, and behave like matte cotton.
     const color = product.color ? new THREE.Color(product.color) : null;
     const applyColor = () => {
       shirt.traverse((child) => {
         if (child.isMesh && child.material) {
-          child.material = child.material.clone();
           child.material.map = null;
           child.material.roughness = 0.9;
           child.material.metalness = 0.0;
@@ -577,7 +622,6 @@ class ClothingRackElement extends HTMLElement {
           texture.encoding = THREE.sRGBEncoding; // r128 equivalent of texture.colorSpace = SRGBColorSpace
           shirt.traverse((child) => {
             if (child.isMesh && child.material) {
-              child.material = child.material.clone();
               child.material.map = texture;
               child.material.roughness = 0.9;
               child.material.metalness = 0.0;
@@ -626,6 +670,61 @@ class ClothingRackElement extends HTMLElement {
   // Interaction
   // ---------------------------------------------------------------------------
 
+  // Bind the input scheme for the current viewport: wheel/hover/click on desktop,
+  // touch swipe/tap on the canvas for mobile. Safe to call again after a breakpoint
+  // switch or a rebuild from data-products changes.
+  setupInteractions() {
+    this.teardownInteractions();
+
+    if (this.isMobile) {
+      const canvas = this.renderer && this.renderer.domElement;
+      if (!canvas) return;
+      this._onTouchStart = this.onTouchStart.bind(this);
+      this._onTouchMove = this.onTouchMove.bind(this);
+      this._onTouchEnd = this.onTouchEnd.bind(this);
+      this._onTouchCancel = this.onTouchCancel.bind(this);
+      canvas.addEventListener('touchstart', this._onTouchStart, { passive: true });
+      canvas.addEventListener('touchmove', this._onTouchMove, { passive: false });
+      canvas.addEventListener('touchend', this._onTouchEnd, { passive: false });
+      canvas.addEventListener('touchcancel', this._onTouchCancel, { passive: true });
+      return;
+    }
+
+    if (!this.container) return;
+    this._onWheel = this.onWheel.bind(this);
+    this._onPointerMove = this.onPointerMove.bind(this);
+    this._onPointerLeave = this.onPointerLeave.bind(this);
+    this._onClick = this.onClick.bind(this);
+    this.container.addEventListener('wheel', this._onWheel, { passive: false });
+    this.container.addEventListener('pointermove', this._onPointerMove);
+    this.container.addEventListener('pointerleave', this._onPointerLeave);
+    this.container.addEventListener('click', this._onClick);
+  }
+
+  teardownInteractions() {
+    if (this.container) {
+      if (this._onWheel) this.container.removeEventListener('wheel', this._onWheel);
+      if (this._onPointerMove) this.container.removeEventListener('pointermove', this._onPointerMove);
+      if (this._onPointerLeave) this.container.removeEventListener('pointerleave', this._onPointerLeave);
+      if (this._onClick) this.container.removeEventListener('click', this._onClick);
+    }
+    const canvas = this.renderer && this.renderer.domElement;
+    if (canvas) {
+      if (this._onTouchStart) canvas.removeEventListener('touchstart', this._onTouchStart);
+      if (this._onTouchMove) canvas.removeEventListener('touchmove', this._onTouchMove);
+      if (this._onTouchEnd) canvas.removeEventListener('touchend', this._onTouchEnd);
+      if (this._onTouchCancel) canvas.removeEventListener('touchcancel', this._onTouchCancel);
+    }
+    this._onWheel = null;
+    this._onPointerMove = null;
+    this._onPointerLeave = null;
+    this._onClick = null;
+    this._onTouchStart = null;
+    this._onTouchMove = null;
+    this._onTouchEnd = null;
+    this._onTouchCancel = null;
+  }
+
   onResize() {
     if (!this.camera || !this.renderer || !this.container) return;
     const rect = this.container.getBoundingClientRect();
@@ -634,6 +733,15 @@ class ClothingRackElement extends HTMLElement {
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height);
+
+    // Crossing the 768px breakpoint swaps between the full desktop rack and the
+    // 3-item mobile carousel (and swaps the input listeners to match).
+    const isMobileNow = window.innerWidth < 768;
+    if (this.isLoaded && !this.isTransitioning && isMobileNow !== this.isMobile) {
+      this.rebuildGarments();
+      this.setupInteractions();
+    }
+
     this.computeScrollZone();
   }
 
@@ -672,9 +780,15 @@ class ClothingRackElement extends HTMLElement {
 
     const isScrollingDown = event.deltaY > 0;
     const n = this.garments.length;
-    const next = isScrollingDown
-      ? (this.activeGarmentIndex + 1) % n
-      : (this.activeGarmentIndex - 1 + n) % n;
+    let next;
+    if (this.activeGarmentIndex < 0) {
+      // Idle (nothing popped): down starts at the first garment, up at the last.
+      next = isScrollingDown ? 0 : n - 1;
+    } else {
+      next = isScrollingDown
+        ? (this.activeGarmentIndex + 1) % n
+        : (this.activeGarmentIndex - 1 + n) % n;
+    }
 
     // Scroll only picks the index + view mode; the master function does the rest.
     this.updateRack(next, isScrollingDown ? 'front' : 'back');
@@ -739,6 +853,51 @@ class ClothingRackElement extends HTMLElement {
     });
   }
 
+  // Mobile layout: 3 visible slots rotating through ALL garments in a circular
+  // buffer, so the carousel loops infinitely (indices wrap modulo garment count).
+  //   active : centre (x = 0), pulled forward (z = 1.5), facing front (rotationY = 0)
+  //   left   : (active - 1 + n) % n at x = -2, z = 0, side profile (rotationY = Math.PI / 2)
+  //   right  : (active + 1) % n     at x = +2, z = 0, side profile (rotationY = Math.PI / 2)
+  // Every other garment is parked below the viewport until it rotates into a slot.
+  updateMobileRack(activeIndex, immediate = false) {
+    const total = this.garments.length;
+    if (!total) return;
+
+    const index = ((activeIndex % total) + total) % total;
+    this.activeGarmentIndex = index;
+    this.activeViewMode = 'front';
+
+    const leftIndex = (index - 1 + total) % total;
+    const rightIndex = (index + 1) % total;
+
+    const slots = new Map();
+    slots.set(index, { x: 0, z: 1.5, rotationY: 0 });
+    if (total > 1) slots.set(leftIndex, { x: -2, z: 0, rotationY: Math.PI / 2 });
+    if (total > 2) slots.set(rightIndex, { x: 2, z: 0, rotationY: Math.PI / 2 });
+
+    this.garments.forEach((garment, i) => {
+      const slot = slots.get(i);
+      const position = slot
+        ? { x: slot.x, y: garment.baseY, z: slot.z }
+        : { x: garment.baseX, y: garment.baseY - 12, z: garment.baseZ }; // parked off-screen
+      const rotation = slot
+        ? { x: 0, y: slot.rotationY, z: 0 }
+        : { x: 0, y: -Math.PI / 2, z: 0 };
+
+      // Kill in-flight swipe tweens so fast successive swipes never fight.
+      gsap.killTweensOf(garment.group.position);
+      gsap.killTweensOf(garment.group.rotation);
+
+      if (immediate) {
+        gsap.set(garment.group.position, position);
+        gsap.set(garment.group.rotation, rotation);
+      } else {
+        gsap.to(garment.group.position, { ...position, duration: 0.4, ease: 'power2.out' });
+        gsap.to(garment.group.rotation, { ...rotation, duration: 0.4, ease: 'power2.out' });
+      }
+    });
+  }
+
   onPointerMove(event) {
     // Don't let a resting cursor fight a scroll animation or the click transition.
     if (this.isScrolling || this.isTransitioning) return;
@@ -770,6 +929,56 @@ class ClothingRackElement extends HTMLElement {
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // Mobile touch controls: swipe = circular carousel, tap = open active garment
+  // ---------------------------------------------------------------------------
+
+  onTouchStart(event) {
+    if (this.isTransitioning) return;
+    const touch = event.changedTouches && event.changedTouches[0];
+    if (!touch) return;
+    this.touchStartX = touch.screenX;
+  }
+
+  onTouchMove(event) {
+    // Keep the page from scrolling while swiping the carousel on the canvas.
+    if (event.cancelable) event.preventDefault();
+  }
+
+  onTouchCancel() {
+    this.touchStartX = 0;
+    this.touchEndX = 0;
+  }
+
+  onTouchEnd(event) {
+    if (this.isTransitioning) return;
+    const touch = event.changedTouches && event.changedTouches[0];
+    if (!touch) return;
+
+    this.touchEndX = touch.screenX;
+    const deltaX = this.touchStartX - this.touchEndX;
+
+    const total = this.garments.length;
+    if (!total) return;
+    const current = this.activeGarmentIndex < 0 ? 0 : this.activeGarmentIndex;
+
+    if (deltaX > 40) {
+      // Swiped left → next garment in the circular buffer (wraps over all garments).
+      const activeIndex = (current + 1) % total;
+      this.updateMobileRack(activeIndex);
+    } else if (deltaX < -40) {
+      // Swiped right → previous garment in the circular buffer.
+      const activeIndex = (current - 1 + total) % total;
+      this.updateMobileRack(activeIndex);
+    } else if (Math.abs(deltaX) < 10) {
+      // Tap: raycast at the touch point; only the centred active T-shirt opens.
+      const garment = this.pickGarment(touch);
+      if (garment && garment.index === this.activeGarmentIndex) {
+        this.runClickTransition(garment);
+      }
+    }
+  }
+
   onClick(event) {
     if (this.isTransitioning || this.isScrolling) return;
 
@@ -778,7 +987,14 @@ class ClothingRackElement extends HTMLElement {
     // Only the active garment opens its product page.
     if (garment.index !== this.activeGarmentIndex) return;
 
-    // Lock the scene: wheel + hover + further clicks are ignored until the redirect.
+    this.runClickTransition(garment);
+  }
+
+  // Shared "pull and fill" click timeline — used by desktop click and mobile tap.
+  runClickTransition(garment) {
+    if (this.isTransitioning) return;
+
+    // Lock the scene: wheel + hover + further clicks/taps are ignored until redirect.
     this.isTransitioning = true;
 
     const group = garment.group;
@@ -833,31 +1049,62 @@ class ClothingRackElement extends HTMLElement {
   // ---------------------------------------------------------------------------
 
   animate() {
-    if (!this.renderer) return;
-    requestAnimationFrame(() => this.animate());
+    if (!this.renderer || this._disposed) return;
+    this._rafId = requestAnimationFrame(() => this.animate());
     this.renderer.render(this.scene, this.camera);
   }
 
   dispose() {
+    this._disposed = true;
+    if (this._rafId !== null) {
+      cancelAnimationFrame(this._rafId);
+      this._rafId = null;
+    }
+
     this.clearGarments();
 
-    // Dispose the rack group (shared premium metal material + geometries).
-    if (this.assets.rack) {
-      this.assets.rack.traverse((child) => {
-        if (child.isMesh) {
-          if (child.geometry) child.geometry.dispose();
-          if (child.material) child.material.dispose();
-        }
-      });
+    if (typeof gsap !== 'undefined' && this.assets.rack) {
+      gsap.killTweensOf(this.assets.rack.position);
     }
-    // Dispose the procedural hanger template.
-    if (this.assets.hanger) {
-      this.assets.hanger.traverse((child) => {
-        if (child.isMesh) {
-          if (child.geometry) child.geometry.dispose();
-          if (child.material) child.material.dispose();
+
+    // Dispose a material along with any textures it owns (except the shared
+    // environment texture, which is released once below).
+    const disposeMaterial = (mat) => {
+      if (!mat) return;
+      Object.keys(mat).forEach((key) => {
+        const value = mat[key];
+        if (value && value.isTexture && value !== this.scene.environment) {
+          value.dispose();
         }
       });
+      mat.dispose();
+    };
+    const disposeTree = (root) => {
+      if (!root) return;
+      root.traverse((child) => {
+        if (!child.isMesh) return;
+        if (child.geometry) child.geometry.dispose();
+        const materials = Array.isArray(child.material) ? child.material : [child.material];
+        materials.forEach(disposeMaterial);
+      });
+    };
+
+    // Template geometries/materials are shared by all garment clones, so they
+    // are released here (not per garment in clearGarments).
+    disposeTree(this.assets.rack);
+    disposeTree(this.assets.hanger);
+    Object.keys(this.assets.garmentBlanks).forEach((key) => {
+      disposeTree(this.assets.garmentBlanks[key]);
+    });
+    this.assets.rack = null;
+    this.assets.hanger = null;
+    this.assets.garmentBlanks = {};
+
+    if (this.scene) {
+      if (this.scene.environment && this.scene.environment.isTexture) {
+        this.scene.environment.dispose();
+      }
+      this.scene.environment = null;
     }
 
     if (this.renderer) {
@@ -866,6 +1113,8 @@ class ClothingRackElement extends HTMLElement {
         this.container.removeChild(this.renderer.domElement);
       }
     }
+
+    this.isLoaded = false;
   }
 }
 

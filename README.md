@@ -1,6 +1,6 @@
 # 3D Clothing Rack for Wix
 
-Interactive WebGL clothing rack built as a Wix Custom Element. Garments hang on a floating premium metal rod (no floor or cables); hovering pulls a garment forward and slides its neighbors apart (faked with GSAP), while clicking lifts it off the rack and routes to the product page.
+Interactive WebGL clothing rack built as a Wix Custom Element. Garments hang on a floating premium metal rod (no floor or cables); hovering pulls a garment forward and slides its neighbors apart (faked with GSAP), while clicking lifts it off the rack and routes to the product page. On phones (< 768px) the rack becomes an infinite swipe carousel through all products, with tap-to-open.
 
 ## Stack
 
@@ -63,6 +63,7 @@ Set the element's `data-products` attribute to a JSON array:
 - **Scroll**: the mouse wheel cycles the rack (down → next shows front, up → previous shows back) with a short cooldown — but only while the pointer is over the rack, so the rest of the page still scrolls normally.
 - **Leave**: moving the cursor off the popped tee (or leaving the rack) returns it to its resting side profile — nothing stays popped.
 - **Click**: clicking the active garment plays a smooth "pull and fill" — the rack and other garments drop away while the shirt flies to the camera, drops its hanger, and pushes through the lens to fill the screen with fabric colour before dispatching `garmentClicked` with `{ url }`.
+- **Mobile (< 768px)**: the scene switches to a 3-slot infinite carousel over **all** products — the current garment is centred facing front, with its previous and next neighbors at the sides. Swipe left/right to cycle (wrapping in both directions), and tap the centred garment to play the same "pull and fill" transition. Taps on side/hidden garments are ignored. Resizing across the 768px breakpoint swaps between the desktop rack and mobile carousel automatically.
 
 ## Current limitations
 

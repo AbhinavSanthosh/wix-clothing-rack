@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>3D Clothing Rack — Local Preview</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      font-family: system-ui, sans-serif;
+    }
+    clothing-rack-element {
+      display: block;
+      width: 100%;
+      height: 100vh;
+    }
+    #hint {
+      position: absolute;
+      bottom: 20px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: rgba(0,0,0,0.6);
+      color: #fff;
+      padding: 10px 16px;
+      border-radius: 999px;
+      font-size: 13px;
+      pointer-events: none;
+      user-select: none;
+    }
+    #errors {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      right: 10px;
+      max-height: 200px;
+      overflow: auto;
+      color: #b00;
+      background: rgba(255,255,255,0.95);
+      font-family: monospace;
+      font-size: 12px;
+      padding: 10px;
+      white-space: pre-wrap;
+      z-index: 100;
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <clothing-rack-element id="rack"></clothing-rack-element>
+  <div id="hint">Hover to inspect · Click to take it off</div>
+  <pre id="errors"></pre>
+
+  <script>
+    const errEl = document.getElementById('errors');
+    function logError(msg) {
+      errEl.style.display = 'block';
+      errEl.textContent += msg + '\n';
+    }
+    window.onerror = (msg, url, line, col, err) => {
+      logError(`ERROR: ${msg} @ ${line}:${col}`);
+      return false;
+    };
+    window.addEventListener('unhandledrejection', (e) => {
+      logError(`PROMISE REJECTION: ${e.reason}`);
+    });
+
+    const sampleProducts = [
+      { id: 'product-1', garmentType: 'tee', color: '#ef4444', productUrl: '/product-page/tee-1' },
+      { id: 'product-2', garmentType: 'tee', color: '#3b82f6', productUrl: '/product-page/tee-2' },
+      { id: 'product-3', garmentType: 'tee', color: '#22c55e', productUrl: '/product-page/tee-3' },
+      { id: 'product-4', garmentType: 'tee', color: '#f59e0b', productUrl: '/product-page/tee-4' },
+      { id: 'product-5', garmentType: 'tee', color: '#8b5cf6', productUrl: '/product-page/tee-5' },
+      { id: 'product-6', garmentType: 'tee', color: '#ec4899', productUrl: '/product-page/tee-6' },
+      { id: 'product-7', garmentType: 'tee', color: '#14b8a6', productUrl: '/product-page/tee-7' }
+    ];
+
+    const rack = document.getElementById('rack');
+    rack.setAttribute('data-products', JSON.stringify(sampleProducts));
+
+    rack.addEventListener('garmentClicked', (event) => {
+      console.log('[Preview] Navigating to:', event.detail.url);
+      // In production, Velo handles wixLocation.to(event.detail.url)
+    });
+  </script>
+
+  <script src="./clothing-rack-element.js"></script>
+</body>
+</html>
